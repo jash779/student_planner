@@ -1,0 +1,387 @@
+/*
+ * ============================================================
+ * STUDENT PLANNER  (Terminal / C)
+ * ============================================================
+ * Functions:
+ *  1) Add classes, tasks and exams with date and time
+ *  2) Show today's agenda in time order
+ *  3) Mark a task as done
+ *  4) Show everything due this week
+ * Level up:
+ *  Warns you about days with too many tasks (3 or more),
+ *  so you can move some work to an earlier day.
+ *  Checks what you type: a wrong date, a wrong time, a letter
+ *  where a number should be, or an empty title is asked again
+ *  instead of being saved.
+ *
+ * Data is saved in planner.dat (same folder),
+ * so nothing is lost when you close the program.
+ *
+ * Compile : gcc student_planner.c -o student_planner
+ * Run     : ./student_planner      (Windows: student_planner.exe)
+ * ============================================================
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define MAX_ITEMS 200
+#define HEAVY_DAY 3        /* 3 or more pending tasks on one day = heavy day */
+
+/* one planner entry: a class, a task or an exam */
+struct Item {
+    int  id;
+    char type[10];     /* "class", "task" or "exam" */
+    char title[60];
+    char date[11];     /* DD-MM-YYYY */
+    char time[6];      /* HH:MM (24 hour) */
+    int  done;         /* 0 = pending, 1 = done */
+};
+
+struct Item items[MAX_ITEMS];
+int count = 0;
+int nextId = 1;
+
+/* ---------- small helper functions ---------- */
+
+/* clear the rest of the input line after scanf */
+void flushInput() {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF) { }
+}
+
+/* wait until the user presses Enter */
+void pressEnter() {
+    printf("\nPress Enter to continue...");
+    flushInput();
+}
+
+/* read one whole line into buf (size bytes); a very long line is cut
+   short and the rest of it is thrown away, so it cannot spoil the next answer */
+void readLine(char *buf, int size) {
+    if (fgets(buf, size, stdin) == NULL) { buf[0] = '\0'; return; }
+    if (strchr(buf, '\n') == NULL) flushInput();   /* line was too long */
+    buf[strcspn(buf, "\n")] = '\0';
+}
+
+/* read one number; if the user types letters, ask again */
+int readInt() {
+    int value;
+    char line[64];
+    while (1) {
+        if (fgets(line, sizeof(line), stdin) == NULL) return 0;  /* input closed */
+        if (strchr(line, '\n') == NULL) flushInput();
+        if (sscanf(line, "%d", &value) == 1) return value;
+        printf("Please type a number: ");
+    }
+}
+
+/* true if text is a real date written as DD-MM-YYYY */
+int validDate(const char *text) {
+    int d = 0, m = 0, y = 0, daysInMonth = 31;
+    if (strlen(text) != 10 || text[2] != '-' || text[5] != '-') return 0;
+    if (sscanf(text, "%2d-%2d-%4d", &d, &m, &y) != 3) return 0;
+    if (m < 1 || m > 12 || d < 1 || y < 2000 || y > 2100) return 0;
+    if (m == 4 || m == 6 || m == 9 || m == 11) daysInMonth = 30;
+    if (m == 2) {
+        if ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) daysInMonth = 29;
+        else daysInMonth = 28;
+    }
+    return d <= daysInMonth;
+}
+
+/* true if text is a real time written as HH:MM (24 hour) */
+int validTime(const char *text) {
+    int h = 0, m = 0;
+    if (strlen(text) != 5 || text[2] != ':') return 0;
+    if (sscanf(text, "%2d:%2d", &h, &m) != 2) return 0;
+    return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+}
+
+/* turn "DD-MM-YYYY" into one number so dates are easy to compare */
+long dateKey(const char *date) {
+    int d = 0, m = 0, y = 0;
+    sscanf(date, "%d-%d-%d", &d, &m, &y);
+    return (long)y * 10000 + m * 100 + d;
+}
+
+/* today's date as "DD-MM-YYYY" */
+void todayStr(char *out) {
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    sprintf(out, "%02d-%02d-%04d", t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+}
+
+/* how many days from today (0 = today, 1 = tomorrow, ...) */
+int daysFromToday(const char *date) {
+    int d = 0, m = 0, y = 0;
+    struct tm t = {0}, a;
+    time_t now = time(NULL), todayNoon, thatNoon;
+    sscanf(date, "%d-%d-%d", &d, &m, &y);
+    a = *localtime(&now);
+    a.tm_hour = 12; a.tm_min = 0; a.tm_sec = 0;   /* compare both at noon */
+    t.tm_mday = d; t.tm_mon = m - 1; t.tm_year = y - 1900; t.tm_hour = 12;
+    todayNoon = mktime(&a);
+    thatNoon  = mktime(&t);
+    return (int)((thatNoon - todayNoon) / 86400);
+}
+
+/* ---------- file save / load ---------- */
+
+void saveData() {
+    FILE *f = fopen("planner.dat", "wb");
+    if (f == NULL) {
+        printf("Could not save data!\n");
+        return;
+    }
+    fwrite(&nextId, sizeof(int), 1, f);
+    fwrite(&count,  sizeof(int), 1, f);
+    fwrite(items, sizeof(struct Item), count, f);
+    fclose(f);
+}
+
+void loadData() {
+    FILE *f = fopen("planner.dat", "rb");
+    int savedNextId = 1, savedCount = 0;
+    if (f == NULL) return;   /* first run: no file yet, start empty */
+    if (fread(&savedNextId, sizeof(int), 1, f) != 1 ||
+        fread(&savedCount,  sizeof(int), 1, f) != 1) {
+        fclose(f);
+        return;              /* file is damaged: start with an empty planner */
+    }
+    if (savedCount < 0 || savedCount > MAX_ITEMS ||
+        fread(items, sizeof(struct Item), savedCount, f) != (size_t)savedCount) {
+        fclose(f);
+        return;              /* do not trust a file that does not fit */
+    }
+    fclose(f);
+    count  = savedCount;
+    nextId = savedNextId;
+}
+
+/* ---------- level up: heavy day warning ---------- */
+
+/* count pending tasks+exams on one date */
+int pendingOn(const char *date) {
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        if (!items[i].done && strcmp(items[i].type, "class") != 0
+            && strcmp(items[i].date, date) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+void showWarnings() {
+    for (int i = 0; i < count; i++) {
+        int gap = daysFromToday(items[i].date);
+        int alreadyShown = 0;
+        /* only the first item of each date prints the warning */
+        for (int j = 0; j < i; j++) {
+            if (strcmp(items[j].date, items[i].date) == 0) alreadyShown = 1;
+        }
+        if (!alreadyShown && gap >= 0 && gap <= 7 && pendingOn(items[i].date) >= HEAVY_DAY) {
+            printf("!! WARNING: %s has %d pending tasks - plan some work earlier!\n",
+                   items[i].date, pendingOn(items[i].date));
+        }
+    }
+}
+
+/* ---------- menu actions ---------- */
+
+void addItem() {
+    int choice;
+    struct Item it;
+
+    if (count >= MAX_ITEMS) {
+        printf("\nThe planner is full (%d items). Mark some as done first.\n", MAX_ITEMS);
+        return;
+    }
+
+    printf("\n=== ADD NEW ITEM ===\n");
+    while (1) {
+        printf("Type (1 = class, 2 = task, 3 = exam) : ");
+        choice = readInt();
+        if (choice >= 1 && choice <= 3) break;
+        printf("Please type 1, 2 or 3.\n");
+    }
+
+    if (choice == 1)      strcpy(it.type, "class");
+    else if (choice == 3) strcpy(it.type, "exam");
+    else                  strcpy(it.type, "task");
+
+    while (1) {
+        printf("Title                : ");
+        readLine(it.title, sizeof(it.title));
+        if (it.title[0] != '\0') break;
+        printf("The title cannot be empty.\n");
+    }
+
+    while (1) {
+        printf("Date (DD-MM-YYYY)    : ");
+        readLine(it.date, sizeof(it.date));
+        if (validDate(it.date)) break;
+        printf("That date is not right. Example: 14-12-2026\n");
+    }
+
+    while (1) {
+        printf("Time (HH:MM, 24h)    : ");
+        readLine(it.time, sizeof(it.time));
+        if (validTime(it.time)) break;
+        printf("That time is not right. Example: 09:30\n");
+    }
+
+    it.id   = nextId++;
+    it.done = 0;
+    items[count++] = it;
+    saveData();
+
+    printf("\n%s added successfully with ID %d.\n", it.type, it.id);
+    if (pendingOn(it.date) >= HEAVY_DAY && !it.done && strcmp(it.type, "class") != 0) {
+        printf("!! Note: %s is now a heavy day (%d pending tasks).\n", it.date, pendingOn(it.date));
+    }
+}
+
+void printItem(const struct Item *it) {
+    printf("[%c] %-3d %-13s %-5s  %s\n",
+           it->done ? 'X' : ' ', it->id, it->date, it->time, it->title);
+}
+
+void todayAgenda() {
+    char today[11];
+    struct Item temp[MAX_ITEMS];
+    int n = 0;
+
+    todayStr(today);
+    printf("\n=== TODAY'S AGENDA (%s) ===\n", today);
+
+    /* copy today's items, then bubble sort by time */
+    for (int i = 0; i < count; i++) {
+        if (strcmp(items[i].date, today) == 0) temp[n++] = items[i];
+    }
+    for (int i = 0; i < n - 1; i++) {
+        for (int j = 0; j < n - 1 - i; j++) {
+            if (strcmp(temp[j].time, temp[j + 1].time) > 0) {
+                struct Item swap = temp[j];
+                temp[j] = temp[j + 1];
+                temp[j + 1] = swap;
+            }
+        }
+    }
+
+    if (n == 0) {
+        printf("Nothing planned for today. Enjoy the free time!\n");
+    } else {
+        for (int i = 0; i < n; i++) {
+            printf("%-6s ", temp[i].type);
+            printItem(&temp[i]);
+        }
+        if (pendingOn(today) >= HEAVY_DAY) {
+            printf("!! Heavy day: %d pending tasks today. Start early!\n", pendingOn(today));
+        }
+    }
+}
+
+void markDone() {
+    int id, found = 0;
+
+    printf("\n=== MARK A TASK AS DONE ===\n");
+    printf("Pending items:\n");
+    for (int i = 0; i < count; i++) {
+        if (!items[i].done) {
+            printf("%-6s ", items[i].type);
+            printItem(&items[i]);
+            found = 1;
+        }
+    }
+    if (!found) {
+        printf("Nothing pending. Well done!\n");
+        return;
+    }
+
+    printf("\nEnter ID to mark done (0 = back): ");
+    id = readInt();
+    if (id == 0) return;
+
+    for (int i = 0; i < count; i++) {
+        if (items[i].id == id && !items[i].done) {
+            items[i].done = 1;
+            saveData();
+            printf("Marked done: %s\n", items[i].title);
+            return;
+        }
+    }
+    printf("No pending item with ID %d.\n", id);
+}
+
+void dueThisWeek() {
+    char today[11];
+    int found = 0;
+
+    todayStr(today);
+    printf("\n=== DUE THIS WEEK (next 7 days) ===\n");
+    for (int i = 0; i < count; i++) {
+        int gap = daysFromToday(items[i].date);
+        if (gap >= 1 && gap <= 7) {
+            printf("%-6s ", items[i].type);
+            printItem(&items[i]);
+            found = 1;
+        }
+    }
+    if (!found) printf("Nothing due this week.\n");
+}
+
+void viewAll() {
+    printf("\n=== ALL ITEMS ===\n");
+    if (count == 0) {
+        printf("Planner is empty. Add something first!\n");
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        printf("%-6s ", items[i].type);
+        printItem(&items[i]);
+    }
+}
+
+/* ---------- main menu ---------- */
+
+int main() {
+    int choice;
+    char today[11];
+
+    loadData();
+    todayStr(today);
+
+    while (1) {
+        printf("\n============================================================\n");
+        printf("                  STUDENT PLANNER  (%s)\n", today);
+        printf("============================================================\n");
+        printf("1. Add a class / task / exam\n");
+        printf("2. Today's agenda (time order)\n");
+        printf("3. Mark a task as done\n");
+        printf("4. Due this week\n");
+        printf("5. View all items\n");
+        printf("0. Exit\n");
+        printf("------------------------------------------------------------\n");
+        showWarnings();
+        printf("------------------------------------------------------------\n");
+        printf("Enter your choice: ");
+        choice = readInt();
+
+        if (choice == 0) {
+            saveData();
+            printf("Data saved to planner.dat. Bye!\n");
+            break;
+        } else if (choice == 1) addItem();
+        else if (choice == 2) todayAgenda();
+        else if (choice == 3) markDone();
+        else if (choice == 4) dueThisWeek();
+        else if (choice == 5) viewAll();
+        else printf("Wrong choice, try again.\n");
+
+        pressEnter();
+    }
+    return 0;
+}
